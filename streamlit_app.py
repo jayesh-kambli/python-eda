@@ -1,6 +1,8 @@
 import contextlib
 import io
+import json
 import os
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -20,6 +22,11 @@ MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 # deployment can't have its API credits drained by anonymous visitors.
 ASSISTANT_ACCESS_CODE = os.getenv("ASSISTANT_ACCESS_CODE")
 
+# Max number of AI requests for the whole app per day (all users together).
+# The count is saved in a small JSON file so reloading the page doesn't reset it.
+AI_DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "100"))
+USAGE_FILE = "ai_usage.json"
+
 # Keywords that are not allowed in AI-generated code before we run it.
 # This is a simple safety net, not a real sandbox -- exec() is still exec().
 BLOCKED_KEYWORDS = [
@@ -31,7 +38,6 @@ PALETTE = ["#1F6F5C", "#C17A2E", "#5B6E8C", "#A6403A", "#7C8A56", "#8C5B7C"]
 ACCENT = PALETTE[0]
 
 NAV_PAGES = [
-    "Dataset",
     "Overview",
     "Data Quality",
     "Statistics",
@@ -147,6 +153,117 @@ def make_sample_dataset(n: int = 240, seed: int = 7) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------
+# AI helpers (used by Overview, Statistics and AI Assistant)
+# --------------------------------------------------------------------------
+
+def read_daily_usage() -> int:
+    """How many AI requests the whole app has made today."""
+    today = str(date.today())
+    try:
+        with open(USAGE_FILE) as f:
+            usage = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return 0
+    if usage.get("date") != today:
+        return 0  # new day, start from zero
+    return usage.get("count", 0)
+
+
+def add_daily_usage() -> None:
+    count = read_daily_usage() + 1
+    with open(USAGE_FILE, "w") as f:
+        json.dump({"date": str(date.today()), "count": count}, f)
+
+
+def ask_ai(prompt: str, loading_text: str) -> str | None:
+    """Send a prompt to the model. Returns None if the limit is reached or it fails."""
+    if client is None:
+        st.error("AI isn't configured: OPEN_AI_API_KEY is missing.")
+        return None
+    if read_daily_usage() >= AI_DAILY_LIMIT:
+        st.error(f"Daily AI limit reached ({AI_DAILY_LIMIT} requests). Try again tomorrow.")
+        return None
+
+    add_daily_usage()
+    try:
+        with st.spinner(loading_text, show_time=True):
+            response = client.responses.create(model=MODEL_NAME, input=prompt)
+        return response.output_text.strip()
+    except Exception as e:
+        st.error(f"AI request failed: {e}")
+        return None
+
+
+def parse_json(text: str):
+    """The model sometimes wraps JSON in ```json fences, so strip them first."""
+    text = text.strip().strip("`")
+    if text.startswith("json"):
+        text = text[len("json"):]
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        st.error("The AI answer was not valid JSON. Try again.")
+        return None
+
+
+def dataset_structure(df: pd.DataFrame) -> str:
+    """Describe the columns (not the full data) so we can send it to the AI."""
+    lines = []
+    for col in df.columns:
+        examples = df[col].dropna().unique()[:3]
+        lines.append(
+            f"- {col} | type: {df[col].dtype} | unique: {df[col].nunique()} "
+            f"| missing: {df[col].isna().sum()} | examples: {list(examples)}"
+        )
+    return f"Rows: {len(df)}\nColumns:\n" + "\n".join(lines)
+
+
+def ai_is_unlocked(form_key: str) -> bool:
+    """Show the access-code form if one is set. Returns True when AI can be used."""
+    if not ASSISTANT_ACCESS_CODE:
+        return True
+    if st.session_state.get("assistant_unlocked"):
+        return True
+
+    with st.form(form_key):
+        st.write("AI features call a paid API. Enter the access code to use them.")
+        code_input = st.text_input(
+            "Access code", type="password",
+            label_visibility="collapsed", placeholder="Access code",
+        )
+        if st.form_submit_button("Unlock"):
+            if code_input == ASSISTANT_ACCESS_CODE:
+                st.session_state.assistant_unlocked = True
+                st.rerun()
+            else:
+                st.error("Incorrect access code.")
+    return False
+
+
+def calculate(series: pd.Series, how: str):
+    """Turn an aggregation name from the AI into a real number."""
+    if how == "count":
+        return series.count()
+    if how == "nunique":
+        return series.nunique()
+    numbers = pd.to_numeric(series, errors="coerce")
+    if how == "sum":
+        return numbers.sum()
+    if how == "median":
+        return numbers.median()
+    if how == "min":
+        return numbers.min()
+    if how == "max":
+        return numbers.max()
+    if how == "std":
+        return numbers.std()
+    return numbers.mean()
+
+
+AGGREGATIONS = "sum, mean, median, min, max, std, count, nunique"
+
+
+# --------------------------------------------------------------------------
 # Sidebar: data source + navigation
 # --------------------------------------------------------------------------
 
@@ -167,21 +284,33 @@ elif st.sidebar.button("Load sample dataset", width="stretch"):
     st.session_state.use_sample = True
 
 df = None
+file_size_bytes = 0
 if uploaded_file is not None:
     df = pd.read_csv(uploaded_file)
+    file_size_bytes = uploaded_file.size  # real size of the uploaded file
 elif st.session_state.use_sample:
     df = make_sample_dataset()
+    file_size_bytes = len(df.to_csv(index=False).encode())  # size if saved as CSV
+
+
+def format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 ** 2:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / 1024 ** 2:.2f} MB"
+
 
 if df is not None:
     missing_pct = df.isna().to_numpy().mean() * 100
-    memory_mb = df.memory_usage(deep=True).sum() / (1024 ** 2)
 
     st.sidebar.markdown(
         f"""
         <div class="stat-row"><span>Rows</span><span>{df.shape[0]:,}</span></div>
         <div class="stat-row"><span>Columns</span><span>{df.shape[1]:,}</span></div>
         <div class="stat-row"><span>Missing</span><span>{missing_pct:.1f}%</span></div>
-        <div class="stat-row"><span>Memory</span><span>{memory_mb:.2f} MB</span></div>
+        <div class="stat-row"><span>File size</span><span>{format_size(file_size_bytes)}</span></div>
+        <div class="stat-row"><span>AI used today</span><span>{read_daily_usage()} / {AI_DAILY_LIMIT}</span></div>
         """,
         unsafe_allow_html=True,
     )
@@ -220,12 +349,7 @@ else:
     section_header("Dataset Explorer", page)
     st.markdown('<hr class="header-rule">', unsafe_allow_html=True)
 
-    if page == "Dataset":
-        columns = st.multiselect("Columns", df.columns.tolist(), default=df.columns.tolist())
-        st.caption(f"{df.shape[0]:,} rows × {df.shape[1]:,} columns")
-        st.dataframe(df[columns] if columns else df, width="stretch", height=520)
-
-    elif page == "Overview":
+    if page == "Overview":
         c1, c2, c3, c4 = st.columns(4)
         with c1, st.container(border=True):
             st.metric("Rows", f"{df.shape[0]:,}")
@@ -234,7 +358,57 @@ else:
         with c3, st.container(border=True):
             st.metric("Duplicate rows", f"{df.duplicated().sum():,}")
         with c4, st.container(border=True):
-            st.metric("Memory", f"{df.memory_usage(deep=True).sum() / (1024 ** 2):.2f} MB")
+            st.metric("Data size", format_size(file_size_bytes))
+
+        # ---- AI KPIs and insights ----
+        st.write("")
+        st.markdown("**Key KPIs & insights (AI)**")
+        st.caption("Only the column structure is sent to the AI, not your full data. "
+                   "The numbers are calculated here on the real data.")
+
+        if ai_is_unlocked("unlock_overview"):
+            if st.button("Generate KPIs & insights"):
+                prompt = f"""You are a data analyst. Here is the structure of a dataset:
+
+{dataset_structure(df)}
+
+Pick the 4 most important KPIs for this kind of data and write 4 short insights
+about what this dataset is about and what to look at.
+Each KPI must use one column and one aggregation from: {AGGREGATIONS}.
+
+Reply with ONLY JSON in this format:
+{{"dataset_type": "short description",
+  "kpis": [{{"name": "...", "column": "...", "aggregation": "..."}}],
+  "insights": ["...", "..."]}}"""
+                answer = ask_ai(prompt, "Asking AI for KPIs...")
+                if answer:
+                    st.session_state.overview_ai = parse_json(answer)
+
+            ai_result = st.session_state.get("overview_ai")
+            if ai_result:
+                st.info(f"Dataset type: {ai_result.get('dataset_type', 'unknown')}")
+                kpis = [k for k in ai_result.get("kpis", []) if k.get("column") in df.columns]
+                if kpis:
+                    kpi_cols = st.columns(len(kpis))
+                    for box, kpi in zip(kpi_cols, kpis):
+                        value = calculate(df[kpi["column"]], kpi.get("aggregation", "mean"))
+                        with box, st.container(border=True):
+                            if pd.isna(value):
+                                text = "n/a"
+                            elif float(value).is_integer():
+                                text = f"{int(value):,}"
+                            else:
+                                text = f"{value:,.2f}"
+                            st.metric(kpi["name"], text)
+                            st.caption(f"{kpi.get('aggregation')} of {kpi['column']}")
+                for insight in ai_result.get("insights", []):
+                    st.markdown(f"- {insight}")
+
+        # ---- Dataset preview ----
+        st.write("")
+        st.markdown("**Dataset**")
+        columns = st.multiselect("Columns", df.columns.tolist(), default=df.columns.tolist())
+        st.dataframe(df[columns] if columns else df, width="stretch", height=360)
 
         st.write("")
         left, right = st.columns([2, 3])
@@ -326,6 +500,64 @@ else:
         else:
             st.dataframe(desc, width="stretch", height=460)
 
+        # ---- AI suggested statistics (X versus Y) ----
+        st.write("")
+        st.markdown("**AI suggested statistics (comparisons)**")
+        st.caption("The AI looks at the column structure and suggests which comparisons "
+                   "make sense (for example revenue vs region, churn vs plan). "
+                   "The calculations are done here with pandas.")
+
+        if ai_is_unlocked("unlock_stats"):
+            if st.button("Suggest statistics"):
+                prompt = f"""You are a statistics teacher. Here is the structure of a dataset:
+
+{dataset_structure(df)}
+
+Suggest 4 useful "versus" statistics for this dataset. Each one compares a value
+column against a group column (a category with few unique values).
+If there is a target column like churn, returned, or status, use it in some comparisons.
+Aggregation must be one of: {AGGREGATIONS}.
+
+Reply with ONLY JSON in this format:
+[{{"title": "Revenue vs Region",
+   "value_column": "...", "group_column": "...", "aggregation": "...",
+   "formula": "simple formula, e.g. mean = sum(x) / n",
+   "why": "one sentence on why this is useful"}}]"""
+                answer = ask_ai(prompt, "Asking AI which statistics fit this data...")
+                if answer:
+                    st.session_state.stats_ai = parse_json(answer)
+
+            suggestions = st.session_state.get("stats_ai") or []
+            for item in suggestions:
+                value_col = item.get("value_column")
+                group_col = item.get("group_column")
+                if value_col not in df.columns or group_col not in df.columns:
+                    continue  # AI made up a column name, skip it
+
+                how = item.get("aggregation", "mean")
+                table = (
+                    df.groupby(group_col)[value_col]
+                    .apply(lambda s: calculate(s, how))
+                    .reset_index(name=f"{how} of {value_col}")
+                    .head(20)  # keep charts readable
+                )
+
+                with st.container(border=True):
+                    st.markdown(f"**{item.get('title', value_col + ' vs ' + group_col)}**")
+                    st.caption(item.get("why", ""))
+                    st.code(item.get("formula", ""), language=None)
+                    left, right = st.columns([2, 3])
+                    with left:
+                        st.dataframe(table, hide_index=True, width="stretch")
+                    with right:
+                        fig = px.bar(table, x=group_col, y=table.columns[1],
+                                     color_discrete_sequence=[ACCENT])
+                        fig.update_layout(
+                            height=260, margin=dict(l=0, r=10, t=10, b=0),
+                            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                        )
+                        st.plotly_chart(fig, width="stretch")
+
     elif page == "Correlations":
         numeric = df.select_dtypes(include="number")
 
@@ -400,30 +632,7 @@ else:
                 unsafe_allow_html=True,
             )
 
-        unlocked = True
-        if ASSISTANT_ACCESS_CODE:
-            if "assistant_unlocked" not in st.session_state:
-                st.session_state.assistant_unlocked = False
-            unlocked = st.session_state.assistant_unlocked
-
-            if not unlocked:
-                with st.form("assistant_unlock"):
-                    st.write(
-                        "This feature calls a paid API on every request. "
-                        "Enter the access code to use it."
-                    )
-                    code_input = st.text_input(
-                        "Access code", type="password",
-                        label_visibility="collapsed", placeholder="Access code",
-                    )
-                    if st.form_submit_button("Unlock"):
-                        if code_input == ASSISTANT_ACCESS_CODE:
-                            st.session_state.assistant_unlocked = True
-                            st.rerun()
-                        else:
-                            st.error("Incorrect access code.")
-
-        if unlocked:
+        if ai_is_unlocked("unlock_assistant"):
             user_query = st.text_input(
                 "Analysis request",
                 placeholder="e.g. Show average revenue by region, sorted descending",
@@ -436,9 +645,10 @@ else:
             if st.button("Generate code"):
                 if user_query.strip() == "":
                     st.warning("Enter a request first.")
-                elif client is None:
-                    st.error("The AI Assistant isn't configured: OPEN_AI_API_KEY is missing.")
                 else:
+                    # Clear the old answer so it's clear a new one is coming,
+                    # even when the new code ends up looking the same.
+                    st.session_state.generated_code = ""
                     prompt = f"""You are an expert Python data analyst.
 
 Dataset columns:
@@ -458,18 +668,15 @@ Rules:
 5. Do not use markdown or code fences.
 6. Return only Python code."""
 
-                    with st.spinner("Generating code..."):
-                        response = client.responses.create(
-                            model=MODEL_NAME,
-                            input=prompt,
-                        )
-
-                    # The model sometimes adds ```python fences even when told not to.
-                    code = response.output_text.strip().strip("`")
-                    if code.startswith("python"):
-                        code = code[len("python"):].strip()
-
-                    st.session_state.generated_code = code
+                    answer = ask_ai(prompt, "Writing pandas code for your question...")
+                    if answer:
+                        # The model sometimes adds ```python fences even when told not to.
+                        code = answer.strip("`")
+                        if code.startswith("python"):
+                            code = code[len("python"):].strip()
+                        st.session_state.generated_code = code
+                        st.session_state.code_version = st.session_state.get("code_version", 0) + 1
+                        st.success("New code generated.")
 
             if st.session_state.generated_code:
                 st.write("")
@@ -477,6 +684,7 @@ Rules:
                 edited_code = st.text_area(
                     "Generated code",
                     value=st.session_state.generated_code,
+                    key=f"code_box_{st.session_state.get('code_version', 0)}",
                     height=200,
                     label_visibility="collapsed",
                 )

@@ -3,4 +3,4 @@ myenv
 .gitignore
 .claude
 __pycache__/
-*.pyc
+*.pycai_usage.json

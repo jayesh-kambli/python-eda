@@ -6,11 +6,11 @@ and a pandas assistant for ad-hoc questions in plain language.
 
 ## Features
 
-- **Dataset** — browse and filter the raw table.
-- **Overview** — row/column counts, memory footprint, column types, and a
-  per-column summary (dtype, non-null count, missing %, unique values).
+- **Overview** — row/column counts, file size, AI-picked KPIs and insights,
+  the raw table, column types, and a per-column summary.
 - **Data Quality** — missing value counts and share of the dataset affected.
-- **Statistics** — descriptive statistics for numeric or all columns.
+- **Statistics** — descriptive statistics, plus AI-suggested "X vs Y"
+  comparisons (with formulas) calculated on the real data.
 - **Correlations** — correlation heatmap across numeric columns.
 - **Distributions** — histogram with adjustable bins and summary stats for a
   chosen numeric column.
@@ -57,3 +57,10 @@ the loaded dataframe. A keyword filter blocks obvious escapes (`import os`,
 `subprocess`, `open(`, `eval(`, etc.), but this is not a sandbox — review
 generated code before running it, especially on data you didn't create
 yourself.
+
+There is also a daily limit for the whole app (all users together), saved in
+`ai_usage.json` so reloading the page doesn't reset it. It resets every day:
+
+```
+AI_DAILY_LIMIT=100
+```
